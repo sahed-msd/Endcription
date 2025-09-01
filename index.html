@@ -1,0 +1,305 @@
+09.02 12:05 AM
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Anonymous P2P Messenger — HTML/JS/CSS</title>
+<style>
+  /* Simple dark, professional UI */
+  :root{
+    --bg:#0b1220; --card:#0f1726; --accent:#ef476f; --muted:#9fb0c8; --glass: rgba(255,255,255,0.04);
+    font-family: Inter, system-ui, "Noto Sans Bengali", system-ui, sans-serif;
+  }
+  html,body{height:100%; margin:0; background:linear-gradient(180deg,var(--bg),#071021); color:#e6f0fb}
+  .wrap{max-width:980px; margin:28px auto; padding:20px;}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+  h1{font-size:18px;margin:0;color:var(--accent)}
+  .grid{display:grid;grid-template-columns:1fr 420px;gap:16px;margin-top:18px}
+  .card{background:var(--card); padding:14px;border-radius:12px; box-shadow:0 8px 30px rgba(2,6,23,0.6); }
+  label{display:block;font-size:12px;color:var(--muted); margin-bottom:6px}
+  textarea, input[type=text], input[type=file], select{
+    width:100%; padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04);
+    background:transparent;color:inherit; resize:vertical;
+  }
+  button{background:var(--accent); color:white; border:none; padding:8px 10px;border-radius:8px; cursor:pointer}
+  .muted{color:var(--muted); font-size:12px}
+  .row{display:flex; gap:8px; align-items:center;}
+  .messages{height:420px; overflow:auto; background:var(--glass); padding:12px; border-radius:8px}
+  .bubble{background:rgba(255,255,255,0.03); padding:8px 10px;border-radius:8px;margin:8px 0; max-width:75%}
+  .bubble.me{background:rgba(239,71,111,0.12); margin-left:auto}
+  .composer{display:flex; gap:8px; margin-top:10px; align-items:center}
+  .tiny{font-size:12px;color:var(--muted)}
+  .watermark-overlay{position:absolute; inset:0; display:flex; align-items:flex-end; justify-content:flex-start; pointer-events:none; padding:6px; font-size:12px; color:rgba(255,255,255,0.08);}
+  /* small UX polish */
+  pre{background:transparent;color:var(--muted); padding:8px;border-radius:8px; overflow:auto}
+  .right{display:flex;flex-direction:column; gap:8px;}
+  .canvas-wrap{position:relative; display:inline-block}
+  /* prevent selection where possible */
+  *{user-select:none}
+  input, textarea{user-select:text}
+  @media (max-width:900px){ .grid{grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Anonymous P2P Messenger</h1>
+    <div class="tiny">No accounts • P2P (manual signaling) • Ephemeral</div>
+  </header>
+
+  <div class="grid">
+    <!-- LEFT: Messaging UI -->
+    <div class="card">
+      <label>Connection status: <span id="status" class="muted">idle</span></label>
+
+      <div class="messages" id="messages" aria-live="polite"></div>
+
+      <div class="composer">
+        <input id="msgInput" type="text" placeholder="Type message or emoji" onkeydown="if(event.key==='Enter')sendMsg()" />
+        <input id="imgInput" type="file" accept="image/*" />
+        <button id="sendBtn" onclick="sendMsg()">Send</button>
+        <button id="clearBtn" onclick="clearLocal()">Clear</button>
+      </div>
+
+      <div class="tiny" style="margin-top:8px">Messages auto-delete locally after <span id="ttlSpan">60</span>s (per-message).</div>
+    </div>
+
+    <!-- RIGHT: Signaling / Controls -->
+    <div class="card right">
+      <div>
+        <label>1) Create offer (Room-maker)</label>
+        <div class="row">
+          <button id="createOfferBtn">Create Offer</button>
+          <button id="copyOfferBtn">Copy Offer</button>
+        </div>
+        <label>Local Offer</label>
+        <textarea id="localOffer" rows="4" placeholder="offer will appear here"></textarea>
+      </div>
+
+      <div style="margin-top:12px">
+        <label>2) Paste remote answer (the other peer pastes their answer here)</label>
+        <textarea id="remoteAnswer" rows="4" placeholder="paste remote answer (answer SDP)"></textarea>
+        <div style="display:flex; gap:8px; margin-top:6px;">
+          <button id="acceptAnswerBtn">Accept Answer</button>
+          <button id="createAnswerBtn">Create Answer (if you are the joiner)</button>
+        </div>
+      </div>
+
+      <div style="margin-top:12px">
+        <label class="muted">Manual signaling helps keep things serverless — you copy/paste offer ↔ answer between two bros.</label>
+      </div>
+
+      <div style="margin-top:12px">
+        <label>Settings</label>
+        <div style="display:flex; gap:8px;">
+          <select id="ttlSelect">
+            <option value="30">30s</option>
+            <option value="60" selected>60s</option>
+            <option value="120">120s</option>
+            <option value="300">300s</option>
+          </select>
+          <div class="muted">Message TTL</div>
+        </div>
+      </div>
+
+      <div style="margin-top:12px">
+        <label>Debug / Manual SDP (optional)</label>
+        <pre id="debug" style="height:80px"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Templates (hidden) -->
+<template id="textTpl">
+  <div class="bubble"><!-- text --></div>
+</template>
+
+<script>
+/*
+  Anonymous P2P Messenger (single-file)
+  - manual WebRTC signaling (copy-paste)
+  - dataChannel for text + image (dataURL)
+  - image rendered to canvas with watermark to discourage save
+  - per-message TTL (deleted locally)
+  - many client-side restrictions to reduce easy saving:
+      disable right-click, selection, drag, copy, contextmenu on images/canvas
+  IMPORTANT: web cannot force OS-level screenshot prevention.
+*/
+
+// --------- Globals ---------
+let pc = null;
+let dc = null;
+let messagesEl = document.getElementById('messages');
+let statusEl = document.getElementById('status');
+let localOfferEl = document.getElementById('localOffer');
+let remoteAnswerEl = document.getElementById('remoteAnswer');
+let debugEl = document.getElementById('debug');
+let ttlSelect = document.getElementById('ttlSelect');
+let ttlSpan = document.getElementById('ttlSpan');
+let msgInput = document.getElementById('msgInput');
+let imgInput = document.getElementById('imgInput');
+
+let MESSAGE_TTL = parseInt(ttlSelect.value, 10);
+ttlSelect.onchange = () => { MESSAGE_TTL = parseInt(ttlSelect.value, 10); ttlSpan.textContent = MESSAGE_TTL; };
+
+// UI protections
+document.addEventListener('contextmenu', e => e.preventDefault()); // disable right-click globally
+document.addEventListener('copy', e => e.clipboardData.clearData() && e.preventDefault()); // try to block copy
+document.addEventListener('cut', e => e.preventDefault());
+document.addEventListener('dragstart', e => e.preventDefault());
+document.addEventListener('mousedown', e => { if (e.button===2) e.preventDefault(); });
+
+// prevent default download via links (if any)
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[download]');
+  if (a) e.preventDefault();
+});
+
+// ensure selection allowed for inputs only
+Array.from(document.querySelectorAll('input, textarea')).forEach(el => el.onfocus = () => el.style.userSelect = 'text');
+
+// --------- helpers ---------
+function logDebug(...args){
+  debugEl.textContent = args.map(a => (typeof a === 'string'? a : JSON.stringify(a))).join('\\n');
+}
+
+function setStatus(s){ statusEl.textContent = s; }
+
+function appendText(msg, who='them', ttl=MESSAGE_TTL){
+  const d = document.createElement('div');
+  d.className = 'bubble' + (who==='me' ? ' me' : '');
+  d.textContent = msg;
+  messagesEl.appendChild(d);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  scheduleDelete(d, ttl);
+}
+
+function appendImage(dataUrl, who='them', ttl=MESSAGE_TTL){
+  const wrap = document.createElement('div');
+  wrap.className = 'bubble' + (who==='me' ? ' me' : '');
+  const canvasWrap = document.createElement('div');
+  canvasWrap.className = 'canvas-wrap';
+  const canvas = document.createElement('canvas');
+  canvas.style.maxWidth = '320px';
+  canvas.style.borderRadius = '8px';
+  canvasWrap.appendChild(canvas);
+  // watermark overlay (pointer-events none so can't be selected)
+  const overlay = document.createElement('div');
+  overlay.className = 'watermark-overlay';
+  overlay.textContent = 'Anonymous • ephemeral';
+  canvasWrap.appendChild(overlay);
+  wrap.appendChild(canvasWrap);
+  messagesEl.appendChild(wrap);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+
+  // render image into canvas and add watermark text drawn on canvas as well (makes saving harder)
+  const img = new Image();
+  img.onload = () => {
+    const maxW = 600;
+    const scale = Math.min(maxW / img.width, 1, 1);
+    canvas.width = img.width * scale;
+    canvas.height = img.height * scale;
+    const ctx = canvas.getContext('2d');
+    // slight blur background to make direct copy/paste less clean
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = Math.max(12, Math.floor(canvas.width / 18)) + 'px sans-serif';
+    ctx.fillText('Anonymous • ephemeral', 8, canvas.height - 8);
+    // overlay element already shows translucent watermark
+  };
+  img.src = dataUrl;
+
+  // block usual interactions on canvas
+  ['contextmenu','mousedown','mouseup','dblclick','dragstart'].forEach(ev => {
+    canvas.addEventListener(ev, e => e.preventDefault());
+  });
+  scheduleDelete(wrap, ttl);
+}
+
+// remove element after TTL seconds
+function scheduleDelete(node, ttl){
+  setTimeout(() => {
+    try { node.remove(); } catch(e){}
+  }, ttl*1000);
+}
+
+// --------- WebRTC setup ---------
+function createPeer(initiator = true){
+  pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' }
+    ]
+  });
+
+  pc.oniceconnectionstatechange = () => {
+    setStatus(pc.iceConnectionState);
+  };
+
+  pc.onicecandidate = (evt) => {
+    // optional: collect candidates (we're using full SDP copy/paste)
+    logDebug('ICE candidate', evt.candidate && 'present');
+  };
+
+  pc.ondatachannel = (ev) => {
+    dc = ev.channel;
+    setupDC();
+  };
+
+  if (initiator){
+    dc = pc.createDataChannel('chat', { ordered:true });
+    setupDC();
+  }
+}
+
+function setupDC(){
+  if (!dc) return;
+  dc.onopen = () => { setStatus('datachannel-open'); logDebug('Data channel open'); };
+  dc.onclose = () => { setStatus('dc-closed'); };
+  dc.onmessage = ev => {
+    try{
+      const payload = JSON.parse(ev.data);
+      if (payload.type === 'text') appendText(payload.text, 'them', MESSAGE_TTL);
+      else if (payload.type === 'image') appendImage(payload.dataUrl, 'them', MESSAGE_TTL);
+    }catch(e){
+      // old plain text
+      appendText(ev.data, 'them', MESSAGE_TTL);
+    }
+  };
+}
+
+// Create an offer and put SDP in localOfferEl
+document.getElementById('createOfferBtn').onclick = async () => {
+  createPeer(true);
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  // wait for ICE to gather a bit (optional)
+  setTimeout(() => {
+    localOfferEl.value = JSON.stringify(pc.localDescription);
+    logDebug('Offer created');
+  }, 800);
+};
+
+// Copy local offer quickly
+document.getElementById('copyOfferBtn').onclick = () => {
+  localOfferEl.select();
+  try { document.execCommand('copy'); alert('Copied offer to clipboard — send to other peer'); } catch(e){ alert('Copy failed — manually copy') }
+};
+
+// Create answer (for joiner): reads remoteOffer from localOfferEl (the offer field) or from remoteAnswer textarea if provided
+document.getElementById('createAnswerBtn').onclick = async () => {
+  // If localOfferEl has a string and we are joiner, treat it as remote offer
+  let offerText = localOfferEl.value.trim();
+  if (!offerText){
+    alert('Paste remote offer into the Local Offer box (left) first.');
+    return;
+  }
+  const offer = JSON.parse(offerText);
+  createPeer(false);
+  await pc.setRemoteDescription(offer);
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  // show answer for copying back
+  setTimeout(() => { remoteAnswerEl.value = JSON.stringify(pc.l
